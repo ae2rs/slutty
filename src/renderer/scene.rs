@@ -2,7 +2,7 @@
 //! rows libghostty marked dirty, and rows the cursor left or entered, are
 //! rebuilt.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use libghostty_vt::color::Rgb;
 use libghostty_vt::unicode;
@@ -10,6 +10,11 @@ use libghostty_vt::unicode;
 use super::atlas::{Atlas, Full, Glyph};
 use crate::font::{Face, Fonts, Metrics, Weight};
 use crate::terminal::{Cell, CellStyle, Cursor, CursorShape, Frame, Grapheme};
+
+/// The longest a pane shows its last complete build while a newer one is
+/// unfinished. Past it, a flood that keeps every build from finishing shows
+/// rows as they are built rather than nothing new at all.
+const MAX_HOLD: Duration = Duration::from_millis(200);
 
 /// A solid rectangle, in pixels from the grid's top-left corner. The layout
 /// matches `RectInstance` in shaders.metal.
@@ -102,6 +107,9 @@ struct RowCache {
 pub struct Scene {
     rows: Vec<RowCache>,
     rebuild_all: bool,
+    /// Since when the instances below are an older, complete build, shown
+    /// while rows of the newer one wait past their deadline.
+    held_since: Option<Instant>,
     /// The cell rows were shaped around: runs break at the cursor.
     split: Option<(u16, u16)>,
     pub rects: Vec<RectInstance>,
@@ -143,8 +151,17 @@ impl Scene {
             }
             self.split = split;
         }
+        let rebuild_all = self.rebuild_all;
         let complete = self.build_rows(frame, split, fonts, atlas, deadline)?;
         self.rebuild_all = false;
+        frame.changed = !complete;
+        // Half built, the pane would show some rows new and some old: it keeps
+        // its last complete build instead, unless the atlas lost that build's
+        // glyphs or output has kept it from finishing for too long.
+        if !complete && !rebuild_all && self.held_since.get_or_insert_with(Instant::now).elapsed() < MAX_HOLD {
+            return Ok(());
+        }
+        self.held_since = None;
 
         self.rects.clear();
         self.glyphs.clear();
@@ -162,9 +179,7 @@ impl Scene {
         }
         self.overlay_rects.clear();
         self.overlay_glyphs.clear();
-        self.build_overlay(frame, overlay, cursor, fonts, atlas)?;
-        frame.changed = !complete;
-        Ok(())
+        self.build_overlay(frame, overlay, cursor, fonts, atlas)
     }
 
     /// Builds the dirty rows, in order, until `deadline`; always at least one,
@@ -467,13 +482,32 @@ mod tests {
             (scene.glyphs.len(), frame.changed)
         };
         assert_eq!(build(&mut scene, &mut atlas, &mut t, past), (2, true), "one row a build");
-        assert_eq!(build(&mut scene, &mut atlas, &mut t, past), (4, true));
+        assert_eq!(build(&mut scene, &mut atlas, &mut t, past), (2, true), "held until complete");
         assert_eq!(build(&mut scene, &mut atlas, &mut t, None), (6, false));
         // After an atlas reset, rows not built yet show nothing rather than stale glyphs.
         atlas.reset();
         scene.invalidate();
         assert_eq!(build(&mut scene, &mut atlas, &mut t, past), (2, true));
         assert_eq!(build(&mut scene, &mut atlas, &mut t, None), (6, false));
+    }
+
+    #[test]
+    fn a_half_built_pane_shows_its_last_complete_build() {
+        let (mut t, fonts, mut atlas, mut scene) = setup();
+        t.write(b"ab\r\ncd\r\nef");
+        scene.build(&mut t.frame(), &FOCUSED, &fonts, &mut atlas, None).expect("room");
+        let complete = scene.glyphs.clone();
+        t.write(b"\x1b[Hxyz\r\nuvw");
+        let mut frame = t.frame();
+        scene.build(&mut frame, &FOCUSED, &fonts, &mut atlas, Some(Instant::now())).expect("room");
+        assert!(frame.changed);
+        drop(frame);
+        assert_eq!(scene.glyphs, complete, "no row of the newer build shows yet");
+        std::thread::sleep(MAX_HOLD);
+        scene.build(&mut t.frame(), &FOCUSED, &fonts, &mut atlas, Some(Instant::now())).expect("room");
+        assert_ne!(scene.glyphs, complete, "past the hold, rows show as they are built");
+        scene.build(&mut t.frame(), &FOCUSED, &fonts, &mut atlas, None).expect("room");
+        assert_eq!(scene.glyphs.len(), 8);
     }
 
     #[test]
