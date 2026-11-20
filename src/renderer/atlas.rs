@@ -1,7 +1,7 @@
 //! Where each glyph lives in the atlas texture. Pure bookkeeping: bitmaps
 //! wait in `pending` until the GPU side uploads them.
 
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
 
 use crate::font::{Bitmap, FontId, Fonts};
 
@@ -34,7 +34,7 @@ pub struct Upload {
 
 pub struct Atlas {
     size: u32,
-    glyphs: HashMap<(FontId, u16), Option<Glyph>>,
+    glyphs: FxHashMap<(FontId, u16), Option<Glyph>>,
     shelf_x: u32,
     shelf_y: u32,
     shelf_height: u32,
@@ -88,7 +88,15 @@ impl Atlas {
     }
 
     fn new(size: u32, generation: u64) -> Self {
-        Self { size, glyphs: HashMap::new(), shelf_x: 0, shelf_y: 0, shelf_height: 0, pending: Vec::new(), generation }
+        Self {
+            size,
+            glyphs: FxHashMap::default(),
+            shelf_x: 0,
+            shelf_y: 0,
+            shelf_height: 0,
+            pending: Vec::new(),
+            generation,
+        }
     }
 
     /// Shelf packing: glyphs fill a row left to right, rows stack down.

@@ -15,6 +15,7 @@ use objc2_core_text::{
     kCTFontFeatureSettingsAttribute, kCTFontOpenTypeFeatureTag, kCTFontOpenTypeFeatureValue, kCTFontWeightTrait,
     kCTForegroundColorFromContextAttributeName,
 };
+use rustc_hash::FxHashMap;
 
 use super::{raster, shape};
 use crate::config::{self, FontWeight};
@@ -89,7 +90,7 @@ pub struct Shaped {
     pub x: f32,
 }
 
-type ShapeCache = HashMap<Box<str>, Rc<[Shaped]>>;
+type ShapeCache = FxHashMap<Box<str>, Rc<[Shaped]>>;
 
 /// A rasterised glyph: premultiplied RGBA, cropped to its ink.
 #[derive(Debug)]
@@ -123,7 +124,7 @@ pub struct Fonts {
     /// Every font shaping has used, indexed by [`FontId`].
     fonts: RefCell<Vec<CFRetained<CTFont>>>,
     ids: RefCell<HashMap<String, FontId>>,
-    shaped: RefCell<HashMap<Face, ShapeCache>>,
+    shaped: RefCell<FxHashMap<Face, ShapeCache>>,
 }
 
 impl Fonts {

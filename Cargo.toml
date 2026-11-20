@@ -23,6 +23,7 @@ regex = { version = "1.13", default-features = false, features = ["std", "perf",
 postcard = { version = "1", default-features = false, features = ["use-std"] }
 clap = { version = "4", features = ["derive"] }
 serde_json = "1"
+rustc-hash = "2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6"
