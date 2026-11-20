@@ -19,7 +19,7 @@ use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer, kCAGravityTopLeft};
 
 use super::atlas::{Atlas, Full, MAX_SIZE};
 use super::scene::{Chrome, GlyphInstance, Line, Overlay, RectInstance, Scene};
-use crate::font::{Fonts, Metrics};
+use crate::font::{Face, Fonts, Metrics, Shaped, Weight};
 use crate::mux::PaneId;
 use crate::terminal::Frame;
 
@@ -113,7 +113,7 @@ impl Renderer {
         let atlas = Atlas::default();
         let texture = atlas_texture(&device, atlas.size()).ok_or_else(|| err("no atlas texture"))?;
 
-        Ok(Self {
+        let mut renderer = Self {
             device,
             queue,
             rect_pipeline,
@@ -123,7 +123,9 @@ impl Renderer {
             atlas,
             scenes: HashMap::new(),
             chrome: Chrome::default(),
-        })
+        };
+        renderer.warm();
+        Ok(renderer)
     }
 
     pub fn device(&self) -> &Device {
@@ -139,6 +141,7 @@ impl Renderer {
         self.fonts = fonts;
         self.atlas.reset();
         self.scenes.clear();
+        self.warm();
     }
 
     /// Draws the tiled panes into `surface` over `clear` (transparent when
@@ -230,6 +233,26 @@ impl Renderer {
             (screen, Zone::Always, Batch::Glyphs(&self.chrome.glyphs)),
         ]);
         pack(&self.device, &batches, clear, self.atlas.generation())
+    }
+
+    /// Rasterises the glyphs TUIs draw most, so a burst of output that uses
+    /// them only looks them up.
+    fn warm(&mut self) {
+        let ascii: String = (b'!'..=b'~').map(|b| format!("{} ", char::from(b))).collect();
+        let lines: String = ('\u{2500}'..='\u{259f}').map(|c| format!("{c} ")).collect();
+        let faces = [Weight::Regular, Weight::Bold, Weight::Faint]
+            .into_iter()
+            .flat_map(|weight| [false, true].map(|italic| (Face { weight, italic }, ascii.as_str())));
+        let glyphs: Vec<Shaped> = faces
+            .chain([(Face::default(), lines.as_str())])
+            .flat_map(|(face, text)| self.fonts.shape(text, face).to_vec())
+            .collect();
+        for shaped in glyphs {
+            if self.atlas.glyph(&self.fonts, shaped.font, shaped.glyph).is_err() {
+                break;
+            }
+        }
+        self.upload_glyphs();
     }
 
     fn build(&mut self, panes: &mut [PaneDraw<'_>], chrome: &[Line]) -> Result<(), Full> {
