@@ -128,7 +128,9 @@ impl Scene {
 
     /// Fails when the atlas is full; the caller resets it, invalidates every
     /// scene and builds again. Past `deadline`, rows are left for a later
-    /// build: they stay dirty, and so does the frame.
+    /// build: they stay dirty, and so does the frame. A build of every row,
+    /// such as after the atlas started over, ignores the deadline: the rows
+    /// it left would show nothing, their glyphs being gone.
     pub fn build(
         &mut self,
         frame: &mut Frame,
@@ -151,15 +153,18 @@ impl Scene {
             }
             self.split = split;
         }
-        let rebuild_all = self.rebuild_all;
+        let deadline = deadline.filter(|_| !self.rebuild_all);
         let complete = self.build_rows(frame, split, fonts, atlas, deadline)?;
         self.rebuild_all = false;
         frame.changed = !complete;
         // Half built, the pane would show some rows new and some old: it keeps
-        // its last complete build instead, unless the atlas lost that build's
-        // glyphs or output has kept it from finishing for too long.
-        if !complete && !rebuild_all && self.held_since.get_or_insert_with(Instant::now).elapsed() < MAX_HOLD {
-            return Ok(());
+        // its last complete build instead, unless output has kept it from
+        // finishing for too long.
+        if !complete {
+            if self.held_since.get_or_insert_with(Instant::now).elapsed() < MAX_HOLD {
+                return Ok(());
+            }
+            log::info!("a pane left unfinished for {MAX_HOLD:?} shows its rows as they are built");
         }
         self.held_since = None;
 
@@ -200,9 +205,7 @@ impl Scene {
                 continue;
             }
             let late = built && deadline.is_some_and(|deadline| Instant::now() >= deadline);
-            // A late row keeps showing what it showed, unless the atlas
-            // started over: then its glyphs are gone.
-            if !late || self.rebuild_all {
+            if !late {
                 cache.rects.clear();
                 cache.glyphs.clear();
                 cache.blink_rects.clear();
@@ -481,14 +484,16 @@ mod tests {
             scene.build(&mut frame, &FOCUSED, &fonts, atlas, deadline).expect("room");
             (scene.glyphs.len(), frame.changed)
         };
-        assert_eq!(build(&mut scene, &mut atlas, &mut t, past), (2, true), "one row a build");
-        assert_eq!(build(&mut scene, &mut atlas, &mut t, past), (2, true), "held until complete");
+        assert_eq!(build(&mut scene, &mut atlas, &mut t, past), (6, false), "a new scene builds every row");
+        t.write(b"\x1b[Hgh\r\nij\r\nkl");
+        assert_eq!(build(&mut scene, &mut atlas, &mut t, past), (6, true), "one row a build, held");
         assert_eq!(build(&mut scene, &mut atlas, &mut t, None), (6, false));
-        // After an atlas reset, rows not built yet show nothing rather than stale glyphs.
+        // After an atlas reset every row is built at once: one left for later
+        // would show nothing, its glyphs being gone.
+        t.write(b"\x1b[Hmn");
         atlas.reset();
         scene.invalidate();
-        assert_eq!(build(&mut scene, &mut atlas, &mut t, past), (2, true));
-        assert_eq!(build(&mut scene, &mut atlas, &mut t, None), (6, false));
+        assert_eq!(build(&mut scene, &mut atlas, &mut t, past), (6, false));
     }
 
     #[test]
