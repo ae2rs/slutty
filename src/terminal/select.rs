@@ -620,6 +620,32 @@ mod tests {
         assert_eq!(t.selection_text(), None);
     }
 
+    /// rho prints its transcript as logical lines for the terminal to wrap:
+    /// copied whole, they come back as rho wrote them.
+    #[test]
+    fn a_rho_printout_copies_unwrapped_and_intact() {
+        let printout = [
+            "\x1b[1mword\x1b[0m word word word word word word word",
+            "",
+            "| key | value |",
+            "| --- | ----- |",
+            "| a   | 1     |   ",
+            "```sh",
+            "ls -l",
+            "```",
+        ];
+        let mut t = terminal(&format!("{}\r\n", printout.join("\r\n")));
+        t.start_copy_mode();
+        t.copy_mode(Command::Move(copy_mode::Motion::Top));
+        t.copy_mode(Command::Select(copy_mode::Kind::Line));
+        t.copy_mode(Command::Move(copy_mode::Motion::Bottom));
+        let copied = t.close_copy_mode(true).expect("a selection");
+        assert_eq!(
+            copied.trim_end_matches('\n'),
+            "word word word word word word word word\n\n| key | value |\n| --- | ----- |\n| a   | 1     |\n```sh\nls -l\n```"
+        );
+    }
+
     #[test]
     fn search_counts_and_highlights_matches() {
         let mut t = terminal("abc x abc\r\nAbc");

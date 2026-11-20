@@ -127,14 +127,16 @@ impl Pane {
         buf.clear();
         let status = self.pty.read(buf, PUMP_BUDGET);
         if !buf.is_empty() {
+            let showed = self.shows_rho_scrollback();
             let vars = self.terminal.write(buf);
-            let printed = vars.iter().any(|(name, value)| name == SCROLLBACK && value == "1");
             self.user_vars.extend(vars);
             pumped.output = true;
             pumped.info_changed = self.refresh_info();
-            if printed && self.shows_rho_scrollback() {
-                self.terminal.close_search();
-                self.terminal.start_copy_mode();
+            let shows = self.shows_rho_scrollback();
+            follow_rho_printout(&mut self.terminal, showed, shows);
+            // A rho that left keeps no printout, so a later one starts afresh.
+            if showed && !self.runs_rho() {
+                self.user_vars.remove(SCROLLBACK);
             }
         }
         self.flush();
@@ -280,6 +282,21 @@ impl Pane {
     }
 }
 
+/// Copy mode opens on rho's printout once it is shown, and closes once rho
+/// takes it back or leaves, without asking rho for its screen again.
+fn follow_rho_printout(terminal: &mut Terminal, showed: bool, shows: bool) {
+    match (showed, shows) {
+        (false, true) => {
+            terminal.close_search();
+            terminal.start_copy_mode();
+        }
+        (true, false) => {
+            terminal.close_copy_mode(false);
+        }
+        _ => {}
+    }
+}
+
 /// The process check matters: a rho that died leaves its variables set.
 fn runs_rho(process: Option<&Process>) -> bool {
     process.is_some_and(|p| p.name() == "rho")
@@ -305,4 +322,27 @@ fn shell_env(id: super::PaneId) -> Vec<(OsString, OsString)> {
         env.push(("LANG".into(), "en_US.UTF-8".into()));
     }
     env
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn terminal() -> Terminal {
+        let geometry = Geometry { cols: 20, rows: 4, cell_width: 8, cell_height: 16 };
+        Terminal::new(geometry, &Config::default()).expect("terminal")
+    }
+
+    #[test]
+    fn copy_mode_follows_rho_s_printout() {
+        let mut t = terminal();
+        follow_rho_printout(&mut t, false, true);
+        assert!(t.in_copy_mode(), "opens once the printout is shown");
+        follow_rho_printout(&mut t, true, true);
+        assert!(t.in_copy_mode());
+        follow_rho_printout(&mut t, true, false);
+        assert!(!t.in_copy_mode(), "closes once rho takes it back or leaves");
+        follow_rho_printout(&mut t, false, false);
+        assert!(!t.in_copy_mode());
+    }
 }
