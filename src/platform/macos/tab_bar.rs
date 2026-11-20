@@ -37,10 +37,6 @@ pub struct Spinner {
     pub color: Rgb,
 }
 
-/// Lays out `tabs` across `cols` cells. Each reads `⠋ 2 dir `: rho's mark,
-/// the index, then the active pane's directory. Without `focused`, the bar
-/// greys out as WezTerm's `window_frame` does; rho's static marks keep their colors.
-/// An inactive tab under the pointer (`hover`) turns aqua.
 /// One tab as the tab bar shows it.
 pub struct TabView<'a> {
     pub active: bool,
@@ -48,6 +44,10 @@ pub struct TabView<'a> {
     pub info: &'a PaneInfo,
 }
 
+/// Lays out `tabs` across `cols` cells. Each reads `⠋ 2 dir `: rho's mark,
+/// the index, then the active pane's directory. Without `focused`, the bar
+/// greys out as WezTerm's `window_frame` does; rho's static marks keep their colors.
+/// An inactive tab under the pointer (`hover`) turns aqua; one where rho works greys.
 pub fn build(
     tabs: &[TabView<'_>],
     theme: &Theme,
@@ -64,19 +64,19 @@ pub fn build(
     let mut spinners = Vec::new();
     for (i, tab) in tabs.iter().enumerate() {
         let inset = if i == 0 { " ".repeat(EDGE) } else { String::new() };
+        let working = tab.info.rho == Some(RhoActivity::Working);
         let fg = match (focused, tab.active) {
             (false, _) => theme.inactive_titlebar_fg,
             (true, true) => theme.ansi[3],
             (true, false) if hover == Some(i) => theme.ansi[6],
+            (true, false) if working => theme.ansi[8],
             (true, false) => theme.foreground,
         };
         // A cell for a mark, so titles never shift when one appears. The
-        // active tab's working spinner takes the title's color; the others
-        // stay grey.
+        // working spinner takes the title's color.
         let blue = theme.ansi[4];
-        let working = tab.info.rho == Some(RhoActivity::Working);
         let (mark, mark_color) = match tab.info.rho {
-            Some(RhoActivity::Working) => (' ', if tab.active { fg } else { theme.ansi[8] }),
+            Some(RhoActivity::Working) => (' ', fg),
             Some(RhoActivity::Question) => ('?', blue),
             Some(RhoActivity::Stopped) => ('✕', theme.ansi[1]),
             Some(RhoActivity::Unread) => ('•', theme.ansi[2]),
@@ -212,7 +212,7 @@ mod tests {
     }
 
     #[test]
-    fn working_tabs_leave_their_mark_to_a_spinner_in_the_title_color_only_when_active() {
+    fn an_inactive_working_tab_greys_its_title_and_spinner() {
         let rho = PaneInfo { cwd: Some("/a".into()), rho: Some(RhoActivity::Working), ..PaneInfo::default() };
         let tabs = [TabView { active: true, info: &rho }, TabView { active: false, info: &rho }];
         let theme = Theme::default();
@@ -221,6 +221,8 @@ mod tests {
         let rgb = |[r, g, b]: config::Rgb| Rgb { r, g, b };
         let spinner = |cell, color| Spinner { cell, color: rgb(color) };
         assert_eq!(bar.spinners, vec![spinner(2, theme.ansi[3]), spinner(9, theme.ansi[8])]);
+        assert_eq!((bar.line.cells[4].fg, bar.line.cells[6].fg), (rgb(theme.ansi[3]), rgb(theme.ansi[3])));
+        assert_eq!((bar.line.cells[11].fg, bar.line.cells[13].fg), (rgb(theme.ansi[8]), rgb(theme.ansi[8])));
     }
 
     #[test]
