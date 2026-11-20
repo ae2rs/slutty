@@ -327,7 +327,7 @@ impl Terminal {
     /// from the start of the hold.
     pub fn frame(&mut self) -> RefMut<'_, Frame> {
         if self.hold_deadline().is_some_and(|deadline| Instant::now() >= deadline) {
-            log::debug!("synchronized output held too long; releasing it");
+            log::info!("synchronized output held for {HOLD_TIMEOUT:?}; releasing it");
             if let Err(err) = self.vt.set_mode(Mode::SYNC_OUTPUT, false) {
                 log::warn!("releasing synchronized output failed: {err}");
             }

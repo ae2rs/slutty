@@ -1,6 +1,6 @@
 //! `slutty server`: the server as a process of its own.
 
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::{self, Write};
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
@@ -67,7 +67,7 @@ fn ready(daemon: bool) {
     if let Err(err) = stdout.write_all(b"\n").and_then(|()| stdout.flush()) {
         log::warn!("saying the server is ready failed: {err}");
     }
-    let log = open_log().or_else(|err| {
+    let log = crate::open_log("server.log").or_else(|err| {
         log::warn!("opening the log failed: {err}");
         File::options().write(true).open("/dev/null")
     });
@@ -80,11 +80,4 @@ fn ready(daemon: bool) {
         },
         Err(err) => log::warn!("leaving the output as it is: {err}"),
     }
-}
-
-fn open_log() -> io::Result<File> {
-    let home = std::env::home_dir().ok_or_else(|| io::Error::other("no home directory"))?;
-    let dir = home.join("Library/Logs/slutty");
-    fs::create_dir_all(&dir)?;
-    File::options().create(true).append(true).open(dir.join("server.log"))
 }
