@@ -398,6 +398,10 @@ impl Terminal {
             mouse::Action::Release => self.buttons_down = self.buttons_down.saturating_sub(1),
             _ => {}
         }
+        self.report_mouse(input)
+    }
+
+    fn report_mouse(&mut self, input: &MouseInput) -> Result<()> {
         let g = self.geometry();
         self.mouse_event
             .set_action(input.action)
@@ -422,19 +426,17 @@ impl Terminal {
             .encode_to_vec(&self.mouse_event, &mut replies)
     }
 
-    /// Scrolls by `lines` (negative is up, into history), or sends wheel
-    /// buttons to a program that tracks the mouse.
+    /// Scrolls by `lines` (negative is up, into history), or sends one
+    /// wheel press to a program that tracks the mouse, which sets its own
+    /// speed. Wheel buttons are never released: crossterm reads a release
+    /// as another scroll.
     pub fn scroll(&mut self, lines: isize, mods: Mods, x: f32, y: f32) -> Result<()> {
         if lines == 0 {
             return Ok(());
         }
         if self.mouse_tracking() {
             let button = if lines < 0 { mouse::Button::Four } else { mouse::Button::Five };
-            for _ in 0..lines.unsigned_abs() {
-                for action in [mouse::Action::Press, mouse::Action::Release] {
-                    self.mouse(&MouseInput { action, button: Some(button), mods, x, y })?;
-                }
-            }
+            self.report_mouse(&MouseInput { action: mouse::Action::Press, button: Some(button), mods, x, y })?;
         } else {
             self.vt.scroll_viewport(ScrollViewport::Delta(lines));
         }
@@ -619,6 +621,17 @@ mod tests {
         t.key(&input).expect("key");
         assert_eq!(row_text(&mut t, 0), "line8");
         assert_eq!(t.take_replies(), b"a");
+    }
+
+    #[test]
+    fn sends_one_wheel_press_per_scroll_to_a_mouse_tracking_program() {
+        let mut t = terminal();
+        t.write(b"\x1b[?1000h\x1b[?1006h");
+        t.scroll(-3, Mods::empty(), 0.0, 0.0).expect("scroll");
+        assert_eq!(t.take_replies(), b"\x1b[<64;1;1M");
+        t.scroll(2, Mods::empty(), 0.0, 0.0).expect("scroll");
+        assert_eq!(t.take_replies(), b"\x1b[<65;1;1M");
+        assert_eq!(t.buttons_down, 0);
     }
 
     fn press(t: &mut Terminal, key: Key, mods: Mods, text: &str, unshifted: char) -> Vec<u8> {
