@@ -603,6 +603,15 @@ mod tests {
     }
 
     #[test]
+    fn a_program_asking_whether_images_work_hears_they_do() {
+        let mut t = terminal();
+        // What rho asks before drawing any.
+        t.write(b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c");
+        let replies = String::from_utf8(t.take_replies()).expect("text");
+        assert!(replies.contains("i=31;OK"), "{replies:?}");
+    }
+
+    #[test]
     fn images_show_on_the_alternate_screen() {
         let mut t = terminal();
         t.write(b"\x1b[?1049h");
