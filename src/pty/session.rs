@@ -171,7 +171,9 @@ impl Pty {
 
 impl Drop for Pty {
     fn drop(&mut self) {
-        // The reader hangs up the child, waits for it and exits.
+        // The reader hangs up the child, waits for it and exits. Closing the
+        // output first frees a reader blocked on a full queue.
+        drop(std::mem::replace(&mut self.output, mpsc::sync_channel(0).1));
         drop(self.shutdown.take());
         if let Some(reader) = self.reader.take() {
             let _ = reader.join();
@@ -226,7 +228,7 @@ fn read_loop(
         wake_pending.store(true, Ordering::Release);
         wake();
     }
-    reap(&mut child, hung_up);
+    reap(&mut child, hung_up, &mut master, &mut buf);
 }
 
 fn write_loop(mut master: File, input: &Receiver<Vec<u8>>) {
@@ -239,8 +241,10 @@ fn write_loop(mut master: File, input: &Receiver<Vec<u8>>) {
 }
 
 /// Waits for the child to exit. When we hung up on it, it gets a moment to
-/// leave on SIGHUP before SIGKILL.
-fn reap(child: &mut Child, hang_up: bool) {
+/// leave on SIGHUP before SIGKILL, and its output is read and thrown away
+/// meanwhile: a child cannot finish exiting while what it wrote to the
+/// terminal is still queued.
+fn reap(child: &mut Child, hang_up: bool, master: &mut File, buf: &mut [u8]) {
     if hang_up {
         let pid = child.id().cast_signed();
         // SAFETY: plain signal to our own child; a stale pid is not possible
@@ -249,17 +253,38 @@ fn reap(child: &mut Child, hang_up: bool) {
             libc::kill(pid, libc::SIGHUP);
         }
         let deadline = Instant::now() + Duration::from_millis(500);
-        while Instant::now() < deadline {
-            if let Ok(Some(_)) = child.try_wait() {
-                return;
+        let mut killed = false;
+        let mut open = true;
+        while let Ok(None) = child.try_wait() {
+            if !killed && Instant::now() >= deadline {
+                let _ = child.kill();
+                killed = true;
             }
-            thread::sleep(Duration::from_millis(10));
+            if open {
+                open = discard_output(master, buf);
+            } else {
+                thread::sleep(Duration::from_millis(10));
+            }
         }
-        let _ = child.kill();
     }
     match child.wait() {
         Ok(status) => log::info!("child exited: {status}"),
         Err(err) => log::warn!("waiting for child failed: {err}"),
+    }
+}
+
+/// Reads and drops what the child wrote, waiting up to 10ms for it. False
+/// once every slave descriptor is closed.
+fn discard_output(master: &mut File, buf: &mut [u8]) -> bool {
+    let mut fds = [libc::pollfd { fd: master.as_raw_fd(), events: libc::POLLIN, revents: 0 }];
+    match poll(&mut fds, 10) {
+        Ok(()) if fds[0].revents == 0 => return true,
+        Ok(()) => {}
+        Err(_) => return false,
+    }
+    match master.read(buf) {
+        Ok(n) => n > 0,
+        Err(err) => err.kind() == io::ErrorKind::Interrupted,
     }
 }
 
@@ -273,19 +298,24 @@ fn wait_readable(master: &File, shutdown: &OwnedFd) -> io::Result<Readable> {
         libc::pollfd { fd: master.as_raw_fd(), events: libc::POLLIN, revents: 0 },
         libc::pollfd { fd: shutdown.as_raw_fd(), events: libc::POLLIN, revents: 0 },
     ];
+    poll(&mut fds, -1)?;
+    // The shutdown pipe only ever hangs up, when its write end is dropped.
+    if fds[1].revents != 0 { Ok(Readable::Shutdown) } else { Ok(Readable::Data) }
+}
+
+/// Polls `fds` for up to `timeout_ms` (-1 waits forever), going on through
+/// signals.
+fn poll(fds: &mut [libc::pollfd], timeout_ms: libc::c_int) -> io::Result<()> {
     loop {
-        // SAFETY: `fds` is a valid array of two pollfd.
-        let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
-        if rc >= 0 {
-            break;
+        // SAFETY: `fds` is a valid slice of pollfd, and its length is tiny.
+        if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms) } >= 0 {
+            return Ok(());
         }
         let err = io::Error::last_os_error();
         if err.kind() != io::ErrorKind::Interrupted {
             return Err(err);
         }
     }
-    // The shutdown pipe only ever hangs up, when its write end is dropped.
-    if fds[1].revents != 0 { Ok(Readable::Shutdown) } else { Ok(Readable::Data) }
 }
 
 fn open_pty(size: WindowSize) -> io::Result<(OwnedFd, OwnedFd)> {
@@ -444,6 +474,27 @@ mod tests {
     #[test]
     fn drop_hangs_up_a_running_child() {
         let (pty, _wakes) = run("/bin/sleep", &["30"]);
+        let start = Instant::now();
+        drop(pty);
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn drop_does_not_wait_for_output_left_unread() {
+        let (pty, _wakes) = run("/usr/bin/yes", &[]);
+        thread::sleep(Duration::from_millis(200));
+        let start = Instant::now();
+        drop(pty);
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn drop_kills_a_child_that_ignores_the_hang_up_mid_flood() {
+        let (pty, wakes) = run("/bin/sh", &["-c", "trap '' HUP; yes"]);
+        for _ in 0..20 {
+            let _ = wakes.recv_timeout(Duration::from_secs(1));
+            pty.read(&mut Vec::new(), usize::MAX);
+        }
         let start = Instant::now();
         drop(pty);
         assert!(start.elapsed() < Duration::from_secs(2));
