@@ -7,12 +7,20 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use super::args::{Cli, CliCommand, Format, PaneArg, ProgramArgs};
-use crate::client;
+use crate::client::{self, ConnectError};
 use crate::mux::{Axis, PaneId, Place, WindowId};
 use crate::proto::{self, ClientMessage, Command, PaneEntry, Program, Reply, Role, ServerMessage};
 
 pub fn run(socket: &Path, cli: Cli) -> ExitCode {
-    let result = Server::connect(socket).and_then(|mut server| server.execute(socket, cli.command));
+    let result = match (Server::connect(socket), cli.command) {
+        // An update changed the protocol: the old server can still be stopped.
+        (Err(ConnectError::Mismatch(header)), CliCommand::KillServer) => {
+            client::stop_server(socket, header.pid).map(|()| String::new()).map_err(|err| err.to_string())
+        }
+        (server, command) => {
+            server.map_err(|err| err.to_string()).and_then(|mut server| server.execute(socket, command))
+        }
+    };
     match result {
         Ok(output) => {
             print!("{output}");
@@ -32,9 +40,9 @@ struct Server {
 }
 
 impl Server {
-    fn connect(socket: &Path) -> Result<Self, String> {
-        let stream = client::connect(socket, Role::Cli).map_err(|err| err.to_string())?;
-        let reader = BufReader::new(stream.try_clone().map_err(|err| err.to_string())?);
+    fn connect(socket: &Path) -> Result<Self, ConnectError> {
+        let stream = client::connect(socket, Role::Cli)?;
+        let reader = BufReader::new(stream.try_clone()?);
         Ok(Self { stream, reader, next_id: 0 })
     }
 
@@ -234,7 +242,7 @@ mod tests {
     use crate::server::{self, Listener};
 
     fn cli(socket: &Path, command: CliCommand) -> Result<String, String> {
-        Server::connect(socket)?.execute(socket, command)
+        Server::connect(socket).map_err(|err| err.to_string())?.execute(socket, command)
     }
 
     fn pane(pane_id: Option<PaneId>) -> PaneArg {
