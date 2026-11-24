@@ -2,13 +2,23 @@
 //! render state so drawing never touches the terminal, and so a later mux
 //! server can ship rows to a client.
 
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use libghostty_vt::color::Rgb;
-use libghostty_vt::render::{CellIterator, Colors, CursorVisualStyle, Dirty, RowIteration, RowIterator, Snapshot};
+use libghostty_vt::render::{
+    CellIterator, Colors, CursorVisualStyle, Dirty, ImageIterator, RowIteration, RowIterator, Snapshot,
+};
 use libghostty_vt::screen::CellWide;
 use libghostty_vt::style::Underline;
 use serde::{Deserialize, Serialize};
 
+use super::image::{self, ImageKey, Pixels, Placement};
 use crate::proto::wire;
+
+/// What a Kitty Unicode placeholder cell holds; the image drawn over it
+/// stands for it.
+const IMAGE_PLACEHOLDER: char = '\u{10EEEE}';
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Grapheme {
@@ -91,12 +101,31 @@ pub struct Frame {
     pub cursor: Option<Cursor>,
     /// Anything changed since the renderer last drew. The renderer clears it.
     pub changed: bool,
+    /// The images on screen, in drawing order.
+    pub images: Vec<Placement>,
+    /// The pixels of the images `images` shows, once they are here.
+    pub pixels: HashMap<ImageKey, Arc<Pixels>>,
+    /// `images` changed since the last update went out.
+    pub images_changed: bool,
+    /// libghostty's count for the placements `images` was read at.
+    placements_generation: Option<u64>,
 }
 
 impl Default for Frame {
     fn default() -> Self {
         let black = Rgb { r: 0, g: 0, b: 0 };
-        Self { cols: 0, rows: Vec::new(), background: black, foreground: black, cursor: None, changed: true }
+        Self {
+            cols: 0,
+            rows: Vec::new(),
+            background: black,
+            foreground: black,
+            cursor: None,
+            changed: true,
+            images: Vec::new(),
+            pixels: HashMap::new(),
+            images_changed: false,
+            placements_generation: None,
+        }
     }
 }
 
@@ -118,23 +147,31 @@ impl SelectionColors {
 pub(super) struct Iterators {
     rows: RowIterator<'static>,
     cells: CellIterator<'static>,
+    images: ImageIterator<'static>,
     text: String,
 }
 
 impl Iterators {
     pub fn new() -> libghostty_vt::error::Result<Self> {
-        Ok(Self { rows: RowIterator::new()?, cells: CellIterator::new()?, text: String::new() })
+        Ok(Self {
+            rows: RowIterator::new()?,
+            cells: CellIterator::new()?,
+            images: ImageIterator::new()?,
+            text: String::new(),
+        })
     }
 }
 
 impl Frame {
-    /// Copies what changed in `snapshot` and marks the snapshot clean.
+    /// Copies what changed in `snapshot` and marks the snapshot clean. Cells
+    /// are `cell` device pixels, which place the images.
     pub(super) fn capture(
         &mut self,
         snapshot: &Snapshot<'static, '_>,
         it: &mut Iterators,
         selection: SelectionColors,
         full: bool,
+        cell: (u32, u32),
     ) -> libghostty_vt::error::Result<()> {
         let colors = snapshot.colors()?;
         let cols = snapshot.cols()?;
@@ -177,7 +214,23 @@ impl Frame {
                 self.changed = true;
             }
         }
+
+        let generation = snapshot.image_placements_generation()?;
+        if matches!(dirty, Dirty::Full) || self.placements_generation != Some(generation) {
+            self.placements_generation = Some(generation);
+            let images = image::placements(snapshot, &mut it.images, cell)?;
+            if images != self.images {
+                self.images = images;
+                self.images_changed = true;
+                self.changed = true;
+            }
+        }
         snapshot.clean()
+    }
+
+    /// Copies from `vt` the pixels of each image shown that the frame lacks.
+    pub(super) fn load_pixels(&mut self, vt: &libghostty_vt::Terminal<'static, 'static>) {
+        image::load(&mut self.pixels, &self.images, vt);
     }
 }
 
@@ -221,6 +274,9 @@ fn copy_row(
         text.clear();
         if visible && cell.graphemes_len()? > 0 {
             cell.graphemes_utf8(text)?;
+            if text.starts_with(IMAGE_PLACEHOLDER) {
+                text.clear();
+            }
         }
         target.cells.push(Cell { text: Grapheme::from_text(text), fg, bg, style });
     }

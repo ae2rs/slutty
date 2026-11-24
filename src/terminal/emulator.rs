@@ -105,11 +105,15 @@ impl Shared {
         let mut state = self.render_state.borrow_mut();
         let full = self.full_redraw.replace(false);
         let colors = self.selection_colors.get();
-        let result = state.update(vt).and_then(|snapshot| {
-            self.frame.borrow_mut().capture(&snapshot, &mut self.iterators.borrow_mut(), colors, full)
-        });
-        if let Err(err) = result {
-            log::error!("capturing the screen failed: {err}");
+        let geometry = self.geometry.get();
+        let cell = (geometry.cell_width, geometry.cell_height);
+        let mut frame = self.frame.borrow_mut();
+        let result = state
+            .update(vt)
+            .and_then(|snapshot| frame.capture(&snapshot, &mut self.iterators.borrow_mut(), colors, full, cell));
+        match result {
+            Ok(()) => frame.load_pixels(vt),
+            Err(err) => log::error!("capturing the screen failed: {err}"),
         }
     }
 }
@@ -149,6 +153,7 @@ impl Terminal {
         });
 
         vt.resize(geometry.cols, geometry.rows, geometry.cell_width, geometry.cell_height)?;
+        vt.set_kitty_image_storage_limit(super::image::STORAGE_LIMIT)?;
 
         vt.on_pty_write({
             let shared = Rc::clone(&shared);
@@ -576,6 +581,49 @@ mod tests {
         assert_eq!(t.frame().cursor.map(|c| c.blinking), Some(false), "steady by default");
         t.write(b"\x1b[5 q");
         assert_eq!(t.frame().cursor.map(|c| c.blinking), Some(true));
+    }
+
+    /// A white 2x2 RGB image, 12 bytes of 0xFF in base64.
+    const WHITE: &str = "////////////////";
+
+    #[test]
+    fn an_image_placed_at_the_cursor_is_captured_with_its_pixels() {
+        let mut t = terminal();
+        t.write(b"ab");
+        t.write(format!("\x1b_Ga=T,f=24,s=2,v=2,i=7,q=2;{WHITE}\x1b\\").as_bytes());
+        let frame = t.frame();
+        let [placed] = frame.images.as_slice() else { panic!("{:?}", frame.images) };
+        assert_eq!((placed.key.id, placed.x, placed.y), (7, 16, 0), "at the cursor, two cells in");
+        assert_eq!((placed.width, placed.height, placed.source), (2, 2, [0, 0, 2, 2]));
+        assert_eq!(placed.layer, super::super::image::Layer::AboveText);
+        assert!(frame.images_changed && frame.changed);
+        let pixels = &frame.pixels[&placed.key];
+        assert_eq!((pixels.width, pixels.height), (2, 2));
+        assert_eq!(pixels.rgba, [u8::MAX; 16], "RGB widened to RGBA");
+    }
+
+    #[test]
+    fn images_show_on_the_alternate_screen() {
+        let mut t = terminal();
+        t.write(b"\x1b[?1049h");
+        t.write(format!("\x1b_Ga=T,f=24,s=2,v=2,i=3,q=2;{WHITE}\x1b\\").as_bytes());
+        assert_eq!(t.frame().images.len(), 1);
+        // Leaving it leaves its images behind, and their pixels go with them.
+        t.write(b"\x1b[?1049l");
+        let frame = t.frame();
+        assert!(frame.images.is_empty() && frame.pixels.is_empty());
+    }
+
+    #[test]
+    fn placeholder_cells_show_their_image_and_no_glyph() {
+        let mut t = terminal();
+        t.write(format!("\x1b_Ga=T,U=1,f=24,s=2,v=2,i=5,c=2,r=1,q=2;{WHITE}\x1b\\").as_bytes());
+        t.write("\x1b[38;5;5m\u{10EEEE}\u{0305}\u{0305}\u{10EEEE}\u{0305}\u{030D}\x1b[0mz".as_bytes());
+        assert_eq!(row_text(&mut t, 0), "  z");
+        let frame = t.frame();
+        let [placed] = frame.images.as_slice() else { panic!("{:?}", frame.images) };
+        assert_eq!((placed.key.id, placed.x, placed.y), (5, 0, 0));
+        assert!(frame.pixels.contains_key(&placed.key));
     }
 
     #[test]

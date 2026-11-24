@@ -573,14 +573,12 @@ mod tests {
     /// A blank pane of `background`, two cells wide.
     fn blank_frame(background: Rgb) -> Frame {
         let blank = Cell { text: Grapheme::Empty, fg: background, bg: None, style: CellStyle::default() };
-        Frame {
-            cols: 2,
-            rows: vec![Row { cells: vec![blank; 2], dirty: true }],
-            background,
-            foreground: background,
-            cursor: None,
-            changed: true,
-        }
+        let mut frame = Frame::default();
+        frame.cols = 2;
+        frame.rows = vec![Row { cells: vec![blank; 2], dirty: true }];
+        frame.background = background;
+        frame.foreground = background;
+        frame
     }
 
     fn pane(frame: &mut Frame, tint: Tint) -> PaneDraw<'_> {

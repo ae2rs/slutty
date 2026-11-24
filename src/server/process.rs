@@ -14,6 +14,11 @@ use crate::config;
 /// stdout when it listens, then writes its log to
 /// `~/Library/Logs/slutty/server.log`.
 pub fn main(socket: PathBuf, daemon: bool) -> ExitCode {
+    use libghostty_vt::kitty::graphics;
+    // SAFETY: no other thread runs yet, so none is inside libghostty.
+    if let Err(err) = unsafe { graphics::set_png_decoder(Some(Box::new(graphics::RustPngDecoder::new()))) } {
+        log::warn!("PNG images will not show: {err}");
+    }
     if daemon && let Err(err) = daemonize() {
         log::error!("going to the background failed: {err}");
         return ExitCode::FAILURE;

@@ -13,7 +13,7 @@ include = ["/src", "/assets/fonts", "/LICENSE-APACHE", "/LICENSE-MIT", "/README.
 
 [dependencies]
 # libghostty-vt 1.0.1. crates.io only has pre-1.0 releases of the bindings.
-libghostty-vt = { git = "https://github.com/uzaaft/libghostty-rs", rev = "483ea3d5247b214060da58ef6037a95f30ae89fb" }
+libghostty-vt = { git = "https://github.com/uzaaft/libghostty-rs", rev = "483ea3d5247b214060da58ef6037a95f30ae89fb", features = ["png"] }
 libc = "0.2"
 log = "0.4"
 env_logger = { version = "0.11", default-features = false, features = ["auto-color", "humantime"] }
