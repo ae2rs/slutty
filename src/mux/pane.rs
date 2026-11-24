@@ -19,6 +19,11 @@ use crate::terminal::{Frame, Geometry, KeyInput, MouseInput, Notification, Termi
 /// onto the normal screen for copy mode, and back to `0` when it wipes it.
 const SCROLLBACK: &str = "rho_scrollback";
 
+/// What rho's bash tool sets on each command it runs. A server an agent
+/// started keeps them, and every rho opened in its panes would then take
+/// itself for one that agent launched.
+const RHO_SESSION_MARKERS: [&str; 2] = ["RHO_SESSION_ID", "RHO_MODEL"];
+
 /// rho's key for the scrollback handoff: it prints its transcript, or
 /// brings its own screen back.
 const HANDOFF: &[u8] = b"\x13";
@@ -104,6 +109,7 @@ impl Pane {
     ) -> io::Result<Self> {
         let terminal = Terminal::new(geometry, config).map_err(io::Error::other)?;
         spawn.env = shell_env(id);
+        spawn.unset = RHO_SESSION_MARKERS.map(OsString::from).to_vec();
         spawn.env.extend_from_slice(env);
         let wake = Arc::clone(wake);
         let pty = Pty::spawn(&spawn, window_size(geometry), move || wake())?;

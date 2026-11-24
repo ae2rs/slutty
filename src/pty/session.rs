@@ -50,6 +50,8 @@ pub struct Spawn {
     pub login: bool,
     pub cwd: Option<PathBuf>,
     pub env: Vec<(OsString, OsString)>,
+    /// Variables of this process the program does not inherit.
+    pub unset: Vec<OsString>,
 }
 
 impl Spawn {
@@ -64,12 +66,12 @@ impl Spawn {
             .map(Path::to_path_buf)
             .or(home)
             .or_else(|| std::env::var_os("HOME").map(PathBuf::from));
-        Self { program, args: Vec::new(), login: true, cwd, env: Vec::new() }
+        Self { program, args: Vec::new(), login: true, cwd, env: Vec::new(), unset: Vec::new() }
     }
 
     /// `program` with `args`, found on `PATH`, in this process's directory.
     pub fn command(program: PathBuf, args: Vec<OsString>) -> Self {
-        Self { program, args, login: false, cwd: None, env: Vec::new() }
+        Self { program, args, login: false, cwd: None, env: Vec::new(), unset: Vec::new() }
     }
 }
 
@@ -348,6 +350,9 @@ fn spawn_child(spawn: &Spawn, slave: &OwnedFd) -> io::Result<Child> {
     if let Some(cwd) = &spawn.cwd {
         command.current_dir(cwd);
     }
+    for name in &spawn.unset {
+        command.env_remove(name);
+    }
     command.envs(spawn.env.iter().map(|(k, v)| (k, v)));
     command
         .stdin(Stdio::from(slave.try_clone()?))
@@ -425,6 +430,7 @@ mod tests {
             login: false,
             cwd: None,
             env: Vec::new(),
+            unset: Vec::new(),
         };
         let size = WindowSize { cols: 80, rows: 24, cell_width: 8, cell_height: 16 };
         let (tx, rx) = mpsc::channel();
@@ -469,6 +475,22 @@ mod tests {
         pty.resize(WindowSize { cols: 100, rows: 30, cell_width: 8, cell_height: 16 }).expect("resize");
         let (out, _) = read_until(&pty, &wakes, |out| out.ends_with(b"\r\n"));
         assert_eq!(String::from_utf8_lossy(&out).trim(), "30 100");
+    }
+
+    #[test]
+    fn child_does_not_inherit_what_is_unset() {
+        let spawn = Spawn {
+            unset: vec!["HOME".into()],
+            ..Spawn::command("/bin/sh".into(), vec!["-c".into(), "echo ${HOME-unset}".into()])
+        };
+        let size = WindowSize { cols: 80, rows: 24, cell_width: 8, cell_height: 16 };
+        let (tx, wakes) = mpsc::channel();
+        let pty = Pty::spawn(&spawn, size, move || {
+            let _ = tx.send(());
+        })
+        .expect("spawn");
+        let (out, _) = read_until(&pty, &wakes, |out| out.ends_with(b"\r\n"));
+        assert_eq!(String::from_utf8_lossy(&out).trim(), "unset");
     }
 
     #[test]
