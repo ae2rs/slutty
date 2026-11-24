@@ -14,7 +14,13 @@ use crate::mux::{
     Anchor, Axis, Direction, Extent, Float, PaneId, PaneInfo, Place, PlaceChange, Rect, RhoActivity, WindowId,
 };
 use crate::terminal::copy_mode;
-use crate::terminal::{Cursor, Geometry, Highlight, Notification, Pointer, Row, SearchStatus};
+use crate::terminal::{
+    Cursor, Geometry, Highlight, ImageKey, Notification, Pixels, Placement, Pointer, Row, SearchStatus,
+};
+
+/// The most bytes of pixels one [`ImageChunk`] carries, well under the
+/// largest message.
+const IMAGE_CHUNK: usize = 8 << 20;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ClientMessage {
@@ -387,6 +393,9 @@ pub enum Event {
     Window(WindowState),
     WindowClosed(WindowId),
     Pane(PaneUpdate),
+    /// Pixels of an image a pane shows, sent before the update that places
+    /// it, once per version of the image the UI does not hold.
+    ImagePixels(ImageChunk),
     Clipboard(String),
     Notification {
         pane: PaneId,
@@ -448,6 +457,41 @@ pub struct PaneUpdate {
     pub cursor: Option<Cursor>,
     pub changed: Vec<(u16, Row)>,
     pub overlay: PaneOverlay,
+    /// Every image on screen, in drawing order, when they changed. The UI
+    /// keeps the pixels of these and forgets the others.
+    pub images: Option<Vec<Placement>>,
+}
+
+/// A piece of an image's RGBA pixels, which start over at offset 0.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageChunk {
+    pub pane: PaneId,
+    pub key: ImageKey,
+    pub width: u32,
+    pub height: u32,
+    /// Where `bytes` go in the pixels.
+    pub offset: usize,
+    pub bytes: Vec<u8>,
+}
+
+impl ImageChunk {
+    /// `pixels` in pieces small enough to send.
+    pub fn split(pane: PaneId, key: ImageKey, pixels: &Pixels) -> impl Iterator<Item = Self> + '_ {
+        // An empty image still sends one piece, so the UI hears of it.
+        let pieces = pixels.rgba.len().div_ceil(IMAGE_CHUNK).max(1);
+        (0..pieces).map(move |piece| {
+            let offset = piece * IMAGE_CHUNK;
+            let end = (offset + IMAGE_CHUNK).min(pixels.rgba.len());
+            Self {
+                pane,
+                key,
+                width: pixels.width,
+                height: pixels.height,
+                offset,
+                bytes: pixels.rgba[offset..end].to_vec(),
+            }
+        })
+    }
 }
 
 /// What a pane shows over its cells, and how it takes input.
@@ -515,6 +559,7 @@ mod tests {
                 },
             )],
             overlay: PaneOverlay { mode: Mode::Search(SearchStatus::default()), ..PaneOverlay::default() },
+            images: Some(Vec::new()),
         })));
         round_trip(Input::Key {
             pane,
@@ -544,6 +589,19 @@ mod tests {
             program: Program { command: Some(("vim".into(), vec!["a b".into()])), cwd: Some("/tmp".into()) },
         });
         round_trip(ServerMessage::Response { id: 3, result: Err("no pane 7".into()) });
+    }
+
+    #[test]
+    fn an_image_goes_in_pieces_that_fit_a_message() {
+        let pixels = Pixels { width: 2048, height: 1100, rgba: (0..2048 * 1100 * 4).map(|i| i as u8).collect() };
+        let key = ImageKey { id: 1, generation: 2 };
+        let pieces: Vec<ImageChunk> = ImageChunk::split(PaneId::for_test(1), key, &pixels).collect();
+        assert_eq!(pieces.len(), 2);
+        assert_eq!(pieces[1].offset, IMAGE_CHUNK);
+        let joined: Vec<u8> = pieces.iter().flat_map(|piece| piece.bytes.iter().copied()).collect();
+        assert_eq!(joined, pixels.rgba);
+        let biggest = postcard::to_stdvec(&Event::ImagePixels(pieces[0].clone())).expect("encodes").len();
+        assert!(biggest < 16 << 20, "{biggest} bytes");
     }
 
     #[test]

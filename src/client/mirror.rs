@@ -2,11 +2,12 @@
 //! and the screens of the panes on show. Views draw from it and never wait
 //! on the server.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 
 use crate::mux::{PaneId, Rect, WindowId};
-use crate::proto::{Event, Hover, PaneOverlay, PaneUpdate, WindowState};
-use crate::terminal::{Frame, Notification};
+use crate::proto::{Event, Hover, ImageChunk, PaneOverlay, PaneUpdate, WindowState};
+use crate::terminal::{Frame, ImageKey, Notification, Pixels};
 
 #[derive(Default)]
 pub struct Mirror {
@@ -20,6 +21,8 @@ pub struct Mirror {
 struct Shown {
     frame: Frame,
     overlay: PaneOverlay,
+    /// Images whose pixels are still coming, in pieces.
+    arriving: HashMap<ImageKey, Pixels>,
 }
 
 /// What events changed, for the windows to show.
@@ -63,6 +66,11 @@ impl Mirror {
                 changes.output.insert(window);
                 self.undrawn.insert(update.pane);
                 apply_update(self.panes.entry(update.pane).or_default(), update);
+            }
+            Event::ImagePixels(chunk) => {
+                if self.window_showing(chunk.pane).is_some() {
+                    receive(self.panes.entry(chunk.pane).or_default(), chunk);
+                }
             }
             Event::Clipboard(text) => changes.clipboard = Some(text),
             Event::Notification { pane, notification } => changes.notifications.push((pane, notification)),
@@ -158,6 +166,34 @@ fn apply_update(shown: &mut Shown, update: PaneUpdate) {
     frame.cursor = update.cursor;
     frame.changed = true;
     shown.overlay = update.overlay;
+    if let Some(images) = update.images {
+        frame.pixels.retain(|key, _| images.iter().any(|p| p.key == *key));
+        frame.images = images;
+        // Every piece comes before the update that places it.
+        shown.arriving.clear();
+    }
+}
+
+/// Adds `chunk` to the image it is a piece of, which the frame gets once
+/// whole.
+fn receive(shown: &mut Shown, chunk: ImageChunk) {
+    let ImageChunk { key, width, height, offset, bytes, .. } = chunk;
+    let Some(size) = (width as usize).checked_mul(height as usize).and_then(|n| n.checked_mul(4)) else { return };
+    if offset == 0 {
+        shown.arriving.insert(key, Pixels { width, height, rgba: Vec::with_capacity(size) });
+    }
+    let Some(pixels) = shown.arriving.get_mut(&key).filter(|p| p.rgba.len() == offset) else {
+        log::warn!("a piece of image {} came out of order", key.id);
+        shown.arriving.remove(&key);
+        return;
+    };
+    pixels.rgba.extend_from_slice(&bytes);
+    if pixels.rgba.len() >= size
+        && let Some(mut pixels) = shown.arriving.remove(&key)
+    {
+        pixels.rgba.truncate(size);
+        shown.frame.pixels.insert(key, Arc::new(pixels));
+    }
 }
 
 #[cfg(test)]
@@ -197,6 +233,7 @@ mod tests {
             cursor: None,
             changed: rows.iter().map(|&(y, c)| (y, row(c))).collect(),
             overlay: PaneOverlay::default(),
+            images: None,
         }
     }
 
@@ -235,5 +272,53 @@ mod tests {
         mirror.apply(Event::WindowClosed(w), &mut changes);
         assert_eq!(changes.closed, [w]);
         assert_eq!(mirror.find(a), None);
+    }
+
+    /// An image as a terminal places it, and its pixels.
+    fn placed_image() -> (crate::terminal::Placement, Arc<Pixels>) {
+        let geometry = Geometry { cols: 10, rows: 2, cell_width: 8, cell_height: 16 };
+        let mut t = crate::terminal::Terminal::new(geometry, &crate::config::Config::default()).expect("terminal");
+        t.write(b"\x1b_Ga=T,f=24,s=2,v=2,i=7,q=2;////////////////\x1b\\");
+        let frame = t.frame();
+        (frame.images[0], Arc::clone(&frame.pixels[&frame.images[0].key]))
+    }
+
+    #[test]
+    fn an_image_arrives_in_pieces_and_goes_when_nothing_shows_it() {
+        let (w, a, _) = ids();
+        let mut mirror = Mirror::default();
+        let mut changes = Changes::default();
+        mirror.apply(Event::Window(window(w, &[a])), &mut changes);
+        let (placed, pixels) = placed_image();
+        let piece = |offset: usize, end: usize| {
+            Event::ImagePixels(ImageChunk {
+                pane: a,
+                key: placed.key,
+                width: pixels.width,
+                height: pixels.height,
+                offset,
+                bytes: pixels.rgba[offset..end].to_vec(),
+            })
+        };
+        mirror.apply(piece(0, 10), &mut changes);
+        assert!(mirror.frame(a).unwrap().pixels.is_empty(), "not whole yet");
+        mirror.apply(piece(10, 16), &mut changes);
+        let images = Some(vec![placed]);
+        mirror.apply(Event::Pane(PaneUpdate { images, ..update(a, &[]) }), &mut changes);
+        let frame = mirror.frame(a).unwrap();
+        assert_eq!(frame.images, [placed]);
+        assert_eq!(frame.pixels[&placed.key], pixels);
+
+        // An update that leaves them as they were keeps them.
+        mirror.apply(Event::Pane(update(a, &[(0, 'x')])), &mut changes);
+        assert_eq!(mirror.frame(a).unwrap().pixels.len(), 1);
+        mirror.apply(Event::Pane(PaneUpdate { images: Some(Vec::new()), ..update(a, &[]) }), &mut changes);
+        assert!(mirror.frame(a).unwrap().pixels.is_empty());
+
+        // A piece out of order drops what came of that image.
+        mirror.apply(piece(0, 10), &mut changes);
+        mirror.apply(piece(12, 16), &mut changes);
+        mirror.apply(piece(10, 12), &mut changes);
+        assert!(mirror.frame(a).unwrap().pixels.is_empty());
     }
 }

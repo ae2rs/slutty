@@ -2,19 +2,19 @@
 //! what the attached UI was last told, so it sends only what changed, and
 //! holds a pane's next update until the UI has drawn the last one.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use crate::config::{self, Config};
 use crate::mux::{Layout, Mux, Pane, PaneId, Place, Placement, WindowId};
 use crate::proto::{
-    Command, Event, Floating, Gesture, Hover, Input, Mode, ModeOp, PaneEntry, PaneOverlay, PaneUpdate, Program, Reply,
-    TabState, WindowState,
+    Command, Event, Floating, Gesture, Hover, ImageChunk, Input, Mode, ModeOp, PaneEntry, PaneOverlay, PaneUpdate,
+    Program, Reply, TabState, WindowState,
 };
 use crate::pty::Spawn;
 use crate::scan::{self, RowText};
-use crate::terminal::{Geometry, KeyInput, MouseInput, Release};
+use crate::terminal::{Geometry, ImageKey, KeyInput, MouseInput, Release};
 
 /// A window the CLI opens while no other gives it a size.
 const DEFAULT_SIZE: Geometry = Geometry { cols: 80, rows: 24, cell_width: 16, cell_height: 32 };
@@ -43,6 +43,8 @@ struct Shown {
     overlay: PaneOverlay,
     /// An update went out that the UI has not drawn yet.
     in_flight: bool,
+    /// The images whose pixels the UI holds.
+    images: BTreeSet<ImageKey>,
 }
 
 impl Session {
@@ -324,16 +326,14 @@ impl Session {
         let visible: Vec<PaneId> = ui.windows.values().flat_map(|w| w.shown().map(|(id, _)| id)).collect();
         ui.panes.retain(|id, _| visible.contains(id));
         for id in visible {
-            let shown = ui.panes.get(&id);
-            if shown.is_some_and(|s| s.in_flight) {
+            let told = ui.panes.get(&id);
+            if told.is_some_and(|s| s.in_flight) {
                 continue;
             }
             let Some(pane) = self.mux.pane_mut(id) else { continue };
             let overlay = overlay(pane);
-            let full = shown.is_none();
-            let unchanged_overlay = shown.is_some_and(|s| s.overlay == overlay);
-            if let Some(update) = update(id, pane, full, unchanged_overlay, overlay.clone()) {
-                ui.panes.insert(id, Shown { overlay, in_flight: true });
+            if let Some((update, shown)) = update(id, pane, told, overlay, &mut events) {
+                ui.panes.insert(id, shown);
                 events.push(Event::Pane(update));
             }
         }
@@ -513,11 +513,19 @@ fn overlay(pane: &mut Pane) -> PaneOverlay {
     }
 }
 
-/// The rows that changed in `pane`, or all of them when `full`; `None`
-/// when nothing did.
-fn update(id: PaneId, pane: &mut Pane, full: bool, same_overlay: bool, overlay: PaneOverlay) -> Option<PaneUpdate> {
+/// What changed in `pane` since the UI was `told` it, all of it when it was
+/// told nothing; `None` when nothing did. The pixels of images the UI lacks
+/// go to `events`, ahead of the update that places them.
+fn update(
+    id: PaneId,
+    pane: &mut Pane,
+    told: Option<&Shown>,
+    overlay: PaneOverlay,
+    events: &mut Vec<Event>,
+) -> Option<(PaneUpdate, Shown)> {
+    let full = told.is_none();
     let mut frame = pane.frame();
-    if !full && !frame.changed && same_overlay {
+    if !full && !frame.changed && told.is_some_and(|s| s.overlay == overlay) {
         return None;
     }
     let changed = frame
@@ -531,7 +539,22 @@ fn update(id: PaneId, pane: &mut Pane, full: bool, same_overlay: bool, overlay: 
         })
         .collect();
     frame.changed = false;
-    Some(PaneUpdate {
+
+    let held = told.map(|s| &s.images);
+    let mut images = BTreeSet::new();
+    for key in frame.images.iter().map(|p| p.key) {
+        if held.is_some_and(|held| held.contains(&key)) {
+            images.insert(key);
+        } else if let Some(pixels) = frame.pixels.get(&key)
+            && images.insert(key)
+        {
+            events.extend(ImageChunk::split(id, key, pixels).map(Event::ImagePixels));
+        }
+    }
+    let placements = (full || frame.images_changed).then(|| frame.images.clone());
+    frame.images_changed = false;
+
+    let update = PaneUpdate {
         pane: id,
         cols: frame.cols,
         rows: u16::try_from(frame.rows.len()).unwrap_or(u16::MAX),
@@ -539,8 +562,10 @@ fn update(id: PaneId, pane: &mut Pane, full: bool, same_overlay: bool, overlay: 
         foreground: frame.foreground,
         cursor: frame.cursor,
         changed,
-        overlay,
-    })
+        overlay: overlay.clone(),
+        images: placements,
+    };
+    Some((update, Shown { overlay, in_flight: true, images }))
 }
 
 #[cfg(test)]
@@ -567,17 +592,30 @@ mod tests {
 
     /// Pumps until an update for `pane` holds `needle`.
     fn wait_for(session: &mut Session, pane: PaneId, needle: &str) -> PaneUpdate {
+        match heard_until(session, pane, needle).pop() {
+            Some(Event::Pane(update)) => update,
+            other => unreachable!("{other:?}"),
+        }
+    }
+
+    /// Every event heard, up to the update for `pane` that holds `needle`.
+    fn heard_until(session: &mut Session, pane: PaneId, needle: &str) -> Vec<Event> {
+        let mut heard = Vec::new();
         let start = Instant::now();
         while start.elapsed() < Duration::from_secs(5) {
             session.pump();
             for event in session.events() {
-                if let Event::Pane(update) = event
+                let found = if let Event::Pane(update) = &event
                     && update.pane == pane
                 {
                     session.input(Input::Drawn { panes: vec![pane] });
-                    if text(&update).contains(needle) {
-                        return update;
-                    }
+                    text(update).contains(needle)
+                } else {
+                    false
+                };
+                heard.push(event);
+                if found {
+                    return heard;
                 }
             }
             std::thread::sleep(Duration::from_millis(10));
@@ -632,6 +670,25 @@ mod tests {
         session.attach();
         let update = wait_for(&mut session, pane, "marker");
         assert_eq!(update.changed.len(), usize::from(SIZE.rows), "a full update");
+    }
+
+    #[test]
+    fn an_images_pixels_go_once_ahead_of_the_update_that_places_it() {
+        let mut session = Session::new(|| {}, None, Path::new("/tmp/slutty-test.sock"));
+        session.attach();
+        let image = r"\033_Ga=T,f=24,s=2,v=2,i=7,q=2;////////////////\033\\";
+        let (_, pane) = open(&mut session, sh(&format!("printf '{image}marker'; read line; printf more; sleep 5")));
+        let heard = heard_until(&mut session, pane, "marker");
+        let pixels = heard.iter().position(|e| matches!(e, Event::ImagePixels(c) if c.key.id == 7));
+        let placed = heard.iter().position(
+            |e| matches!(e, Event::Pane(u) if u.images.as_ref().is_some_and(|i| i.iter().any(|p| p.key.id == 7))),
+        );
+        assert!(pixels.is_some_and(|pixels| Some(pixels) < placed), "{pixels:?} then {placed:?}");
+
+        session.request(Command::SendText { pane, text: "x\r".into(), paste: false }).expect("sent");
+        let heard = heard_until(&mut session, pane, "more");
+        assert!(!heard.iter().any(|e| matches!(e, Event::ImagePixels(_))), "sent again");
+        assert!(heard.iter().all(|e| !matches!(e, Event::Pane(u) if u.images.is_some())), "placed again");
     }
 
     #[test]
