@@ -1,7 +1,8 @@
 #include <metal_stdlib>
 using namespace metal;
 
-// Layouts match RectInstance and GlyphInstance in scene.rs.
+// Layouts match RectInstance and GlyphInstance in scene.rs, and
+// ImageInstance in metal.rs.
 struct Uniforms {
     float2 viewport;
     float2 origin;
@@ -22,6 +23,14 @@ struct GlyphInstance {
     float2 uv;
     uchar4 color;
     uint colored;
+};
+
+struct ImageInstance {
+    float2 pos;
+    float2 size;
+    // The part of the texture drawn, in its own 0..1 coordinates.
+    float2 uv;
+    float2 uv_size;
 };
 
 struct RectOut {
@@ -99,4 +108,32 @@ fragment half4 glyph_fragment(GlyphOut in [[stage_in]], texture2d<half> atlas [[
         return half4(tint(t.rgb, in.tint), t.a);
     }
     return half4(in.color.rgb, 1.0h) * (t.a * in.color.a);
+}
+
+struct ImageOut {
+    float4 position [[position]];
+    float2 uv;
+    float2 tint [[flat]];
+};
+
+vertex ImageOut image_vertex(
+    uint vid [[vertex_id]],
+    uint iid [[instance_id]],
+    constant Uniforms& u [[buffer(0)]],
+    const device ImageInstance* images [[buffer(1)]]
+) {
+    ImageInstance i = images[iid];
+    float2 c = corner(vid);
+    ImageOut out;
+    out.position = clip(i.pos + c * i.size, u);
+    out.uv = i.uv + c * i.uv_size;
+    out.tint = u.tint;
+    return out;
+}
+
+fragment half4 image_fragment(ImageOut in [[stage_in]], texture2d<half> image [[texture(0)]]) {
+    constexpr sampler s(coord::normalized, filter::linear, address::clamp_to_edge);
+    // Straight alpha in the texture; the blend wants it premultiplied.
+    half4 t = image.sample(s, in.uv);
+    return half4(tint(t.rgb, in.tint) * t.a, t.a);
 }

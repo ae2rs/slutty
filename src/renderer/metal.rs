@@ -12,8 +12,8 @@ use objc2_metal::{
     MTLBlendFactor, MTLBuffer, MTLClearColor, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue,
     MTLCreateSystemDefaultDevice, MTLDevice, MTLDrawable, MTLLibrary, MTLLoadAction, MTLOrigin, MTLPixelFormat,
     MTLPrimitiveType, MTLRegion, MTLRenderCommandEncoder, MTLRenderPassDescriptor, MTLRenderPipelineDescriptor,
-    MTLRenderPipelineState, MTLResourceOptions, MTLSize, MTLStoreAction, MTLTexture, MTLTextureDescriptor,
-    MTLTextureUsage,
+    MTLRenderPipelineState, MTLResourceOptions, MTLScissorRect, MTLSize, MTLStoreAction, MTLTexture,
+    MTLTextureDescriptor, MTLTextureUsage,
 };
 use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer, kCAGravityTopLeft};
 
@@ -21,7 +21,10 @@ use super::atlas::{Atlas, Full, MAX_SIZE};
 use super::scene::{Chrome, GlyphInstance, Line, Overlay, RectInstance, Scene};
 use crate::font::{Face, Fonts, Metrics, Shaped, Weight};
 use crate::mux::PaneId;
-use crate::terminal::Frame;
+use crate::terminal::{Frame, ImageKey, Layer, Pixels};
+
+/// The widest or tallest texture every Apple GPU takes.
+const MAX_TEXTURE: u32 = 16384;
 
 pub const PIXEL_FORMAT: MTLPixelFormat = MTLPixelFormat::BGRA8Unorm;
 
@@ -43,6 +46,17 @@ struct Uniforms {
     viewport: [f32; 2],
     origin: [f32; 2],
     tint: Tint,
+}
+
+/// One image drawn; the layout matches `ImageInstance` in shaders.metal.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ImageInstance {
+    pos: [f32; 2],
+    size: [f32; 2],
+    /// The part of the texture drawn, in its own 0..1 coordinates.
+    uv: [f32; 2],
+    uv_size: [f32; 2],
 }
 
 type Device = ProtocolObject<dyn MTLDevice>;
@@ -90,12 +104,15 @@ pub struct Renderer {
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     rect_pipeline: Pipeline,
     glyph_pipeline: Pipeline,
+    image_pipeline: Pipeline,
     texture: Retained<ProtocolObject<dyn MTLTexture>>,
     fonts: Fonts,
     atlas: Atlas,
     /// The panes drawn last time. Others are dropped and built from
     /// scratch when they show again.
     scenes: HashMap<PaneId, Scene>,
+    /// A texture for each image the panes drawn last time place.
+    images: HashMap<(PaneId, ImageKey), Retained<Texture>>,
     chrome: Chrome,
 }
 
@@ -109,6 +126,7 @@ impl Renderer {
             .map_err(|e| err(&format!("shaders: {}", e.localizedDescription())))?;
         let rect_pipeline = pipeline(&device, &library, "rect_vertex", "rect_fragment")?;
         let glyph_pipeline = pipeline(&device, &library, "glyph_vertex", "glyph_fragment")?;
+        let image_pipeline = pipeline(&device, &library, "image_vertex", "image_fragment")?;
 
         let atlas = Atlas::default();
         let texture = atlas_texture(&device, atlas.size()).ok_or_else(|| err("no atlas texture"))?;
@@ -118,10 +136,12 @@ impl Renderer {
             queue,
             rect_pipeline,
             glyph_pipeline,
+            image_pipeline,
             texture,
             fonts,
             atlas,
             scenes: HashMap::new(),
+            images: HashMap::new(),
             chrome: Chrome::default(),
         };
         renderer.warm();
@@ -218,12 +238,18 @@ impl Renderer {
             }
         }
         self.upload_glyphs();
+        self.upload_images(panes);
 
         let viewport = [size.width as f32, size.height as f32];
         let screen = Uniforms { viewport, origin: [0.0, 0.0], tint: Tint::NONE };
+        let metrics = self.fonts.metrics();
+        let cell = [metrics.cell_width as f32, metrics.cell_height as f32];
+        let (scenes, textures) = (&self.scenes, &self.images);
         let pane_batches = |floating: bool| {
             let panes = panes.iter().filter(move |p| p.floating == floating);
-            panes.filter_map(|pane| Some(batches_of(self.scenes.get(&pane.id)?, pane, viewport))).flatten()
+            panes
+                .filter_map(move |pane| Some(batches_of(scenes.get(&pane.id)?, pane, viewport, cell, textures)))
+                .flatten()
         };
         let mut batches: Vec<_> = pane_batches(false).collect();
         batches.push((screen, Zone::Always, Batch::Rects(rects)));
@@ -296,6 +322,31 @@ impl Renderer {
         }
     }
 
+    /// Makes a texture of each image the panes place that has none, and lets
+    /// go of the textures of images they no longer place.
+    fn upload_images(&mut self, panes: &[PaneDraw<'_>]) {
+        // Drawing only the strip says nothing about which panes show.
+        if !panes.is_empty() {
+            self.images.retain(|(id, key), _| {
+                panes.iter().any(|pane| pane.id == *id && pane.frame.images.iter().any(|p| p.key == *key))
+            });
+        }
+        for pane in panes {
+            for key in pane.frame.images.iter().map(|p| p.key) {
+                if self.images.contains_key(&(pane.id, key)) {
+                    continue;
+                }
+                let Some(pixels) = pane.frame.pixels.get(&key) else { continue };
+                match image_texture(&self.device, pixels) {
+                    Some(texture) => {
+                        self.images.insert((pane.id, key), texture);
+                    }
+                    None => log::debug!("no texture for a {pixels:?} image"),
+                }
+            }
+        }
+    }
+
     /// Draws each batch `shown` lets through with its uniforms, in order.
     fn encode(&self, target: &Texture, packed: &Packed, shown: Shown) -> Result<Commands, RenderError> {
         let pass = MTLRenderPassDescriptor::new();
@@ -312,16 +363,32 @@ impl Renderer {
 
         let commands = self.queue.commandBuffer().ok_or_else(|| err("no command buffer"))?;
         let encoder = commands.renderCommandEncoderWithDescriptor(&pass).ok_or_else(|| err("no encoder"))?;
+        let whole = MTLScissorRect { x: 0, y: 0, width: target.width(), height: target.height() };
         if let Some(buffer) = &packed.buffer {
             // SAFETY: the uniforms outlive the calls, which copy them; every
-            // offset and count describes instances inside `buffer`.
+            // offset and count describes instances inside `buffer`; the
+            // textures live in `packed`, which outlives the encoding.
             unsafe {
-                encoder.setFragmentTexture_atIndex(Some(&self.texture), 0);
                 for batch in packed.batches.iter().filter(|b| b.count > 0 && shown.lets(b.zone)) {
                     let uniforms = NonNull::from(&batch.uniforms).cast();
                     encoder.setVertexBytes_length_atIndex(uniforms, size_of::<Uniforms>(), 0);
-                    let pipeline = if batch.glyphs { &self.glyph_pipeline } else { &self.rect_pipeline };
-                    encoder.setRenderPipelineState(pipeline);
+                    match &batch.kind {
+                        Kind::Rects => {
+                            encoder.setRenderPipelineState(&self.rect_pipeline);
+                            encoder.setScissorRect(whole);
+                        }
+                        Kind::Glyphs => {
+                            encoder.setRenderPipelineState(&self.glyph_pipeline);
+                            encoder.setFragmentTexture_atIndex(Some(&self.texture), 0);
+                            encoder.setScissorRect(whole);
+                        }
+                        Kind::Image { texture, clip } => {
+                            let Some(clip) = within(*clip, whole) else { continue };
+                            encoder.setRenderPipelineState(&self.image_pipeline);
+                            encoder.setFragmentTexture_atIndex(Some(texture), 0);
+                            encoder.setScissorRect(clip);
+                        }
+                    }
                     encoder.setVertexBuffer_offset_atIndex(Some(buffer), batch.offset, 1);
                     encoder.drawPrimitives_vertexStart_vertexCount_instanceCount(
                         MTLPrimitiveType::TriangleStrip,
@@ -417,27 +484,95 @@ struct Placed {
     zone: Zone,
     offset: usize,
     count: usize,
-    glyphs: bool,
+    kind: Kind,
+}
+
+/// What a batch draws with.
+enum Kind {
+    Rects,
+    Glyphs,
+    /// One image, kept to its pane.
+    Image {
+        texture: Retained<Texture>,
+        clip: MTLScissorRect,
+    },
 }
 
 enum Batch<'a> {
     Rects(&'a [RectInstance]),
     Glyphs(&'a [GlyphInstance]),
+    Image { texture: &'a Retained<Texture>, instance: ImageInstance, clip: MTLScissorRect },
 }
 
-/// What draws `pane`, in order: its scene, then its own rects.
-fn batches_of<'a>(s: &'a Scene, pane: &'a PaneDraw<'_>, viewport: [f32; 2]) -> [(Uniforms, Zone, Batch<'a>); 7] {
+/// What draws `pane`, in order: images below the cell backgrounds, its
+/// scene's backgrounds, images below the text, its text, images above the
+/// text, its overlay, then its own rects. Cells are `cell` device pixels.
+fn batches_of<'a>(
+    s: &'a Scene,
+    pane: &'a PaneDraw<'_>,
+    viewport: [f32; 2],
+    cell: [f32; 2],
+    textures: &'a HashMap<(PaneId, ImageKey), Retained<Texture>>,
+) -> Vec<(Uniforms, Zone, Batch<'a>)> {
     let uniforms = Uniforms { viewport, origin: pane.origin, tint: pane.tint };
     let overlay = if pane.overlay.cursor_blinks(pane.frame.cursor) { Zone::Cursor } else { Zone::Always };
-    [
-        (uniforms, Zone::Always, Batch::Rects(&s.rects)),
+    let size = [pane.frame.cols as f32 * cell[0], pane.frame.rows.len() as f32 * cell[1]];
+    let clip = clip(pane.origin, size, viewport);
+    let images = |layer: Layer| {
+        pane.frame.images.iter().filter(move |p| p.layer == layer).filter_map(move |p| {
+            let texture = textures.get(&(pane.id, p.key))?;
+            let (width, height) = (texture.width() as f32, texture.height() as f32);
+            let [x, y, w, h] = p.source.map(|v| v as f32);
+            let instance = ImageInstance {
+                pos: [p.x as f32, p.y as f32],
+                size: [p.width as f32, p.height as f32],
+                uv: [x / width, y / height],
+                uv_size: [w / width, h / height],
+            };
+            Some((uniforms, Zone::Always, Batch::Image { texture, instance, clip: clip? }))
+        })
+    };
+    let mut batches: Vec<_> = images(Layer::BelowBackground).collect();
+    batches.push((uniforms, Zone::Always, Batch::Rects(&s.rects)));
+    batches.extend(images(Layer::BelowText));
+    batches.extend([
         (uniforms, Zone::Always, Batch::Glyphs(&s.glyphs)),
         (uniforms, Zone::Text, Batch::Rects(&s.blink_rects)),
         (uniforms, Zone::Text, Batch::Glyphs(&s.blink_glyphs)),
+    ]);
+    batches.extend(images(Layer::AboveText));
+    batches.extend([
         (uniforms, overlay, Batch::Rects(&s.overlay_rects)),
         (uniforms, overlay, Batch::Glyphs(&s.overlay_glyphs)),
         (Uniforms { tint: Tint::NONE, ..uniforms }, Zone::Always, Batch::Rects(&pane.rects)),
-    ]
+    ]);
+    batches
+}
+
+/// The part of a `size` pane at `origin` that lies in the viewport, in whole
+/// device pixels; `None` when none does.
+fn clip(origin: [f32; 2], size: [f32; 2], viewport: [f32; 2]) -> Option<MTLScissorRect> {
+    let [left, top] = [origin[0].max(0.0), origin[1].max(0.0)];
+    let right = (origin[0] + size[0]).min(viewport[0]);
+    let bottom = (origin[1] + size[1]).min(viewport[1]);
+    (right > left && bottom > top).then_some(MTLScissorRect {
+        x: left as usize,
+        y: top as usize,
+        width: (right - left) as usize,
+        height: (bottom - top) as usize,
+    })
+}
+
+/// `clip` cut to `whole`, which a scissor may not leave; `None` when nothing
+/// of it is left.
+fn within(clip: MTLScissorRect, whole: MTLScissorRect) -> Option<MTLScissorRect> {
+    let right = (clip.x + clip.width).min(whole.width);
+    let bottom = (clip.y + clip.height).min(whole.height);
+    (right > clip.x && bottom > clip.y).then(|| MTLScissorRect {
+        width: right - clip.x,
+        height: bottom - clip.y,
+        ..clip
+    })
 }
 
 fn pack(device: &Device, batches: &[(Uniforms, Zone, Batch<'_>)], clear: Option<Rgb>, atlas: u64) -> Packed {
@@ -448,12 +583,17 @@ fn pack(device: &Device, batches: &[(Uniforms, Zone, Batch<'_>)], clear: Option<
     for (uniforms, zone, batch) in batches {
         let offset = bytes.len().next_multiple_of(ALIGN);
         bytes.resize(offset, 0);
-        let (raw, count, glyphs) = match batch {
-            Batch::Rects(r) => (as_bytes(r), r.len(), false),
-            Batch::Glyphs(g) => (as_bytes(g), g.len(), true),
+        let (raw, count, kind) = match batch {
+            Batch::Rects(r) => (as_bytes(r), r.len(), Kind::Rects),
+            Batch::Glyphs(g) => (as_bytes(g), g.len(), Kind::Glyphs),
+            Batch::Image { texture, instance, clip } => (
+                as_bytes(std::slice::from_ref(instance)),
+                1,
+                Kind::Image { texture: Retained::clone(texture), clip: *clip },
+            ),
         };
         bytes.extend_from_slice(raw);
-        placed.push(Placed { uniforms: *uniforms, zone: *zone, offset, count, glyphs });
+        placed.push(Placed { uniforms: *uniforms, zone: *zone, offset, count, kind });
     }
     let buffer = NonNull::new(bytes.as_mut_ptr().cast::<c_void>()).filter(|_| !bytes.is_empty()).and_then(|ptr| {
         // SAFETY: `bytes` is valid for its length, which is copied.
@@ -507,6 +647,36 @@ fn atlas_texture(device: &Device, size: u32) -> Option<Retained<ProtocolObject<d
     };
     descriptor.setUsage(MTLTextureUsage::ShaderRead);
     device.newTextureWithDescriptor(&descriptor)
+}
+
+/// A texture holding `pixels`, unless they are too large for one.
+fn image_texture(device: &Device, pixels: &Pixels) -> Option<Retained<Texture>> {
+    let Pixels { width, height, rgba } = pixels;
+    let (width, height) = (*width, *height);
+    let row = width as usize * 4;
+    if width == 0 || height == 0 || width > MAX_TEXTURE || height > MAX_TEXTURE || rgba.len() < row * height as usize {
+        return None;
+    }
+    // SAFETY: valid format and size.
+    let descriptor = unsafe {
+        MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+            MTLPixelFormat::RGBA8Unorm,
+            width as usize,
+            height as usize,
+            false,
+        )
+    };
+    descriptor.setUsage(MTLTextureUsage::ShaderRead);
+    let texture = device.newTextureWithDescriptor(&descriptor)?;
+    let region = MTLRegion {
+        origin: MTLOrigin { x: 0, y: 0, z: 0 },
+        size: MTLSize { width: width as usize, height: height as usize, depth: 1 },
+    };
+    let bytes = NonNull::new(rgba.as_ptr().cast_mut().cast::<c_void>())?;
+    // SAFETY: `rgba` holds `height` rows of `width * 4` bytes, the region is
+    // the whole texture, and Metal only reads the bytes.
+    unsafe { texture.replaceRegion_mipmapLevel_withBytes_bytesPerRow(region, 0, bytes, row) };
+    Some(texture)
 }
 
 fn err(message: &str) -> RenderError {
@@ -695,6 +865,39 @@ mod tests {
         let size = CGSize::new(Offscreen::SIZE as f64, Offscreen::SIZE as f64);
         let packed = offscreen.renderer.prepare(size, &mut panes, &green, &[], None);
         assert_eq!(offscreen.pixel(&packed, Shown::ALL), [0, 0, 200, 255]);
+    }
+
+    /// A black pane showing a red 2x2 image at `x` in `layer`.
+    fn with_image(x: i32, layer: Layer) -> Frame {
+        let mut frame = blank_frame(Rgb { r: 0, g: 0, b: 0 });
+        let key = ImageKey { id: 1, generation: 1 };
+        let red = [200, 0, 0, 255].repeat(4);
+        frame.pixels.insert(key, std::sync::Arc::new(Pixels { width: 2, height: 2, rgba: red }));
+        let source = [0, 0, 2, 2];
+        frame.images = vec![crate::terminal::Placement { key, layer, z: 0, x, y: 0, width: 8, height: 8, source }];
+        frame
+    }
+
+    #[test]
+    fn an_image_shows_in_its_layer() {
+        let mut offscreen = Offscreen::new();
+        let mut above = with_image(0, Layer::AboveText);
+        let packed = offscreen.prepare(&mut [pane(&mut above, Tint::NONE)]);
+        assert_eq!(offscreen.pixel(&packed, Shown::ALL), [200, 0, 0, 255]);
+        let mut below = with_image(0, Layer::BelowBackground);
+        let packed = offscreen.prepare(&mut [pane(&mut below, Tint::NONE)]);
+        assert_eq!(offscreen.pixel(&packed, Shown::ALL), [0, 0, 0, 255], "under the pane's background");
+    }
+
+    #[test]
+    fn an_image_stays_inside_its_pane() {
+        let mut offscreen = Offscreen::new();
+        let mut frame = with_image(-4, Layer::AboveText);
+        let shifted = PaneDraw { origin: [4.0, 0.0], ..pane(&mut frame, Tint::NONE) };
+        let size = CGSize::new(Offscreen::SIZE as f64, Offscreen::SIZE as f64);
+        let blue = Rgb { r: 0, g: 0, b: 200 };
+        let packed = offscreen.renderer.prepare(size, &mut [shifted], &[], &[], Some(blue));
+        assert_eq!(offscreen.pixel(&packed, Shown::ALL), [0, 0, 200, 255], "left of the pane");
     }
 
     #[test]

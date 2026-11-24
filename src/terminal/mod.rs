@@ -10,5 +10,5 @@ mod user_vars;
 
 pub use emulator::{Geometry, KeyInput, MouseInput, Notification, Terminal};
 pub use frame::{Cell, CellStyle, Cursor, CursorShape, Frame, Grapheme, Row};
-pub use image::{ImageKey, Pixels, Placement};
+pub use image::{ImageKey, Layer, Pixels, Placement};
 pub use select::{Highlight, Pointer, Release, SearchStatus};

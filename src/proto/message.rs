@@ -559,7 +559,16 @@ mod tests {
                 },
             )],
             overlay: PaneOverlay { mode: Mode::Search(SearchStatus::default()), ..PaneOverlay::default() },
-            images: Some(Vec::new()),
+            images: Some(vec![Placement {
+                key: ImageKey { id: 3, generation: 9 },
+                layer: crate::terminal::Layer::BelowText,
+                z: -1,
+                x: -4,
+                y: 16,
+                width: 20,
+                height: 10,
+                source: [0, 5, 40, 20],
+            }]),
         })));
         round_trip(Input::Key {
             pane,
