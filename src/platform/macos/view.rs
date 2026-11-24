@@ -16,8 +16,9 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject, Sel};
 use objc2::{AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSEvent, NSEventModifierFlags, NSResponder, NSScreen, NSTextInputClient, NSTrackingArea, NSTrackingAreaOptions,
-    NSView, NSViewLayerContentsRedrawPolicy, NSWindowDelegate, NSWindowOcclusionState,
+    NSDragOperation, NSDraggingInfo, NSEvent, NSEventModifierFlags, NSPasteboardTypeFileURL, NSResponder, NSScreen,
+    NSTextInputClient, NSTrackingArea, NSTrackingAreaOptions, NSView, NSViewLayerContentsRedrawPolicy,
+    NSWindowDelegate, NSWindowOcclusionState,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{
@@ -217,6 +218,23 @@ define_class!(
         #[unsafe(method(paste:))]
         fn paste(&self, _sender: Option<&AnyObject>) {
             self.paste_clipboard();
+        }
+
+        #[unsafe(method(draggingEntered:))]
+        fn dragging_entered(&self, _sender: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
+            NSDragOperation::Copy
+        }
+
+        /// Dropped files go to the pane under the pointer as their paths.
+        #[unsafe(method(performDragOperation:))]
+        fn perform_drag_operation(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> bool {
+            let point = self.convertPoint_fromView(sender.draggingLocation(), None);
+            let s = self.window().map_or(1.0, |w| w.backingScaleFactor());
+            let under = with_app(|app| self.pane_at(app, [point.x * s, point.y * s]).map(|(pane, ..)| pane));
+            under
+                .flatten()
+                .or_else(|| self.active_pane())
+                .is_some_and(|pane| self.paste_from(&sender.draggingPasteboard(), pane))
         }
 
         #[unsafe(method(mouseDown:))]
@@ -468,6 +486,8 @@ impl TerminalView {
         let view: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
         view.setWantsLayer(true);
         view.setLayerContentsRedrawPolicy(NSViewLayerContentsRedrawPolicy::Never);
+        // SAFETY: a constant AppKit defines.
+        view.registerForDraggedTypes(&NSArray::from_slice(&[unsafe { NSPasteboardTypeFileURL }]));
         view
     }
 

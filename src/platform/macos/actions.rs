@@ -3,7 +3,8 @@
 use libghostty_vt::key::{self, Mods};
 use objc2::MainThreadOnly;
 use objc2_app_kit::{
-    NSAlert, NSAlertFirstButtonReturn, NSApplication, NSPasteboard, NSPasteboardTypeString, NSWorkspace,
+    NSAlert, NSAlertFirstButtonReturn, NSApplication, NSPasteboard, NSPasteboardTypeFileURL, NSPasteboardTypeString,
+    NSWorkspace,
 };
 use objc2_foundation::{NSString, NSURL};
 
@@ -134,16 +135,52 @@ impl TerminalView {
     }
 
     pub(super) fn paste_clipboard(&self) {
-        let pasteboard = NSPasteboard::generalPasteboard();
-        // SAFETY: a constant AppKit defines.
-        if let Some(text) = pasteboard.stringForType(unsafe { NSPasteboardTypeString }) {
-            let text = text.to_string();
-            self.restart_blink();
-            if let Some(pane) = self.active_pane() {
-                with_app(|app| app.request(Command::Paste { pane, text }));
-            }
+        if let Some(pane) = self.active_pane() {
+            self.paste_from(&NSPasteboard::generalPasteboard(), pane);
         }
     }
+
+    /// Pastes what `pasteboard` holds into `pane`: the paths of its files,
+    /// escaped for a shell, else its text.
+    pub(super) fn paste_from(&self, pasteboard: &NSPasteboard, pane: PaneId) -> bool {
+        let Some(text) = file_paths(pasteboard).or_else(|| {
+            // SAFETY: a constant AppKit defines.
+            pasteboard.stringForType(unsafe { NSPasteboardTypeString }).map(|text| text.to_string())
+        }) else {
+            return false;
+        };
+        self.restart_blink();
+        with_app(|app| app.request(Command::Paste { pane, text }));
+        true
+    }
+}
+
+/// The files on `pasteboard` as shell words, as a drop or a Finder copy holds
+/// them; its text is then only their names.
+fn file_paths(pasteboard: &NSPasteboard) -> Option<String> {
+    let paths: Vec<String> = pasteboard
+        .pasteboardItems()?
+        .iter()
+        // SAFETY: a constant AppKit defines.
+        .filter_map(|item| item.stringForType(unsafe { NSPasteboardTypeFileURL }))
+        .filter_map(|url| NSURL::URLWithString(&url)?.path())
+        .map(|path| shell_escaped(&path.to_string()))
+        .collect();
+    (!paths.is_empty()).then(|| paths.join(" "))
+}
+
+/// `path` as one shell word: a backslash before anything a shell would read
+/// otherwise.
+fn shell_escaped(path: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "/._-+,:@%=".contains(c) || !(c.is_ascii() || c.is_whitespace());
+    let mut escaped = String::with_capacity(path.len());
+    for c in path.chars() {
+        if !plain(c) {
+            escaped.push('\\');
+        }
+        escaped.push(c);
+    }
+    escaped
 }
 
 /// Sets the font size from the current and the configured one. Windows keep
@@ -183,4 +220,35 @@ pub(super) fn alert(mtm: objc2::MainThreadMarker, message: &str, detail: &str, c
     alert.addButtonWithTitle(&NSString::from_str(confirm));
     alert.addButtonWithTitle(&NSString::from_str("Cancel"));
     alert.runModal() == NSAlertFirstButtonReturn
+}
+
+#[cfg(test)]
+mod tests {
+    use objc2_app_kit::{NSPasteboard, NSPasteboardTypeFileURL, NSPasteboardTypeString};
+    use objc2_foundation::NSString;
+
+    use super::{file_paths, shell_escaped};
+
+    #[test]
+    fn a_copied_file_pastes_as_its_path_not_its_name() {
+        let pasteboard = NSPasteboard::pasteboardWithUniqueName();
+        pasteboard.clearContents();
+        assert_eq!(file_paths(&pasteboard), None);
+        let url = NSString::from_str("file:///Users/l/Desktop/Shot%2016.40.png");
+        // SAFETY: constants AppKit defines.
+        unsafe {
+            pasteboard.setString_forType(&url, NSPasteboardTypeFileURL);
+            pasteboard.setString_forType(&NSString::from_str("Shot 16.40.png"), NSPasteboardTypeString);
+        }
+        assert_eq!(file_paths(&pasteboard).as_deref(), Some("/Users/l/Desktop/Shot\\ 16.40.png"));
+    }
+
+    #[test]
+    fn a_path_is_escaped_into_one_shell_word() {
+        assert_eq!(
+            shell_escaped("/Users/l/Desktop/Shot 16.40.11 (1)\u{202f}PM's.png"),
+            "/Users/l/Desktop/Shot\\ 16.40.11\\ \\(1\\)\\\u{202f}PM\\'s.png"
+        );
+        assert_eq!(shell_escaped("/tmp/café~$x.png"), "/tmp/café\\~\\$x.png");
+    }
 }
