@@ -36,6 +36,12 @@ if [ "${1:-}" = "--install" ]; then
     mkdir -p "$HOME/Applications"
     rm -rf "$HOME/Applications/slutty.app"
     cp -R "$app" "$HOME/Applications/"
+    # macOS ties the permissions it grants to the signature, and an ad-hoc one
+    # changes with each build. Only the maintainer has this certificate.
+    codesign --force --sign "Apple Development: Lucas de Castro (4SHCP2G954)" \
+        --requirements '=designated => identifier "io.github.ae2rs.slutty" and anchor apple generic and certificate leaf[subject.OU] = "4A59CF47AV"' \
+        "$HOME/Applications/slutty.app" ||
+        echo "kept the ad-hoc signature: macOS will ask for its permissions again"
     # Finder and the Dock cache icons by modification date.
     touch "$HOME/Applications/slutty.app"
     echo "installed $HOME/Applications/slutty.app"
